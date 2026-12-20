@@ -244,20 +244,19 @@ npx wrangler tail --format pretty
 
 ### 📊 Worker 请求额度保护
 
-Worker 可以用 Cloudflare GraphQL Analytics 估算当前脚本的当日请求量。达到剩余请求阈值时，新页面的播放和下载会直接访问视频源。已有页面访问 `/view` 时，如果所在数据中心已缓存直连决定，Worker 返回 `302`。该重定向仍计入 Worker 的入站请求。免费计划的每日额度按账户计算。[Worker 用量查询](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-workers-metrics/) · [Workers 额度](https://developers.cloudflare.com/workers/platform/limits/) · [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/)
+播放站通过 Cloudflare GraphQL Analytics 估算账户内所有 Worker 自 UTC 零点以来的合计请求量。达到剩余请求阈值时，新页面的播放和下载会直接访问视频源。已有页面访问 `/view` 时，Worker 按相同规则判断，直连时返回 `302`。重定向仍计入入站请求。统计存在采样和延迟，预留值用于提前降级。[Worker 用量查询](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-workers-metrics/) · [Workers 额度](https://developers.cloudflare.com/workers/platform/limits/) · [Cache API](https://developers.cloudflare.com/workers/runtime-apis/cache/)
 
 | 变量 | 用途 | 默认值 |
 | :-- | :-- | :-- |
 | `CF_ACCOUNT_TAG` | Cloudflare 账户 ID | 空 |
 | `CF_ANALYTICS_API_TOKEN` | 具有 Analytics 读取权限的 API Token，必须使用 Secret | 空 |
-| `CF_WORKER_SCRIPT_NAME` | 当前 Worker 脚本名称 | 空 |
 | `WORKERS_DAILY_REQUEST_LIMIT` | 每日请求额度 | `100000` |
-| `DIRECT_MODE_REMAINING_REQUESTS_THRESHOLD` | 进入直连模式的剩余请求数阈值 | `10000` |
+| `DIRECT_MODE_REMAINING_REQUESTS_THRESHOLD` | 进入直连模式的剩余请求数阈值 | `25000` |
 | `PLAYBACK_MODE_CACHE_TTL_SECONDS` | 代理模式的判断缓存时间，直连决定保留到 UTC 当日结束 | `90` |
 | `FORCE_PLAYBACK_MODE` | 手动指定 `proxy` 或 `direct`；留空时自动判断 | 空 |
 | `NEW_SITE_URL` | 进入直连模式时提供的备用站点 | 空 |
 
-未配置 Analytics 三项参数时使用代理模式，`FORCE_PLAYBACK_MODE` 优先。可访问 `/playback-mode-debug` 查看判断结果。启用 Basic Auth 后可用 `?refresh=1` 手动刷新判断。
+自动模式需要账户 ID 和 Analytics 读取令牌，旧配置中的 `CF_WORKER_SCRIPT_NAME` 已停用。`FORCE_PLAYBACK_MODE` 留空时启用自动判断。可访问 `/playback-mode-debug` 查看判断结果。启用 Basic Auth 后可用 `?refresh=1` 手动刷新判断。
 
 ### 📢 远程通知
 
@@ -367,7 +366,7 @@ IWARA_PASSWORD
 
 `IWARA_USERNAME` 会作为登录接口 JSON 中的 `email` 字段提交，建议填写 Iwara 登录邮箱。若配置后没有生效，请参考上方“自动登录排查”。
 
-请求额度自动保护还需要配置 `CF_ACCOUNT_TAG`、`CF_WORKER_SCRIPT_NAME`，并将 `CF_ANALYTICS_API_TOKEN` 保存为机密。其余阈值、缓存和备用站点变量可参考上方“Worker 请求额度保护”表格。
+请求额度自动保护还需要配置 `CF_ACCOUNT_TAG`，并将 `CF_ANALYTICS_API_TOKEN` 保存为机密。其余阈值、缓存和备用站点变量可参考上方“Worker 请求额度保护”表格。
 
 配置路径：
 

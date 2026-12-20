@@ -5,4 +5,26 @@ compatibility_date = "2026-11-06"
 # 示例：如果要用一个 Worker 绑定两个代理域名，取消注释并替换为自己的域名。
 # [vars]
 # ANIME4K = "1" # 默认启用，设为 "0" 关闭播放器 4K 功能
+# BLOCK_DART = "1" # 仅网页站点可启用，WAF 提前拦截更节省请求
 # SITE_HOST_MAP = "tv-proxy.example.com=www.iwara.tv,ai-proxy.example.com=www.iwara.ai"
+
+# 浏览器缓存，单位为秒。以下为默认值，设为 0 关闭对应缓存，最长 31536000 秒。
+# STATIC_CACHE_TTL_SECONDS = "7776000"   # 文件名带哈希的 JS/CSS，90 天
+# THUMBNAIL_CACHE_TTL_SECONDS = "2592000" # 公开缩略图，30 天
+# AVATAR_CACHE_TTL_SECONDS = "604800"    # 公开头像，7 天
+# AD_CACHE_TTL_SECONDS = "86400"         # 拦截广告的 204 响应，1 天
+# ANIME4K_CACHE_TTL_SECONDS = "31536000" # 带版本的 4K 模块，365 天
+
+# 分级降级，依赖下方 QUOTA_SERVICE 服务绑定
+# QUOTA_PROTECTION = "1"                 # 设为 0 关闭双站降级
+# QUOTA_THRESHOLDS = "85,90,95"          # 头像、缩略图、视频直连的已用百分比，单项 0 禁用该档
+# QUOTA_CHECK_INTERVAL_SECONDS = "90"    # 双站读取用量的间隔，10～3600 秒
+
+# 请求限额，依据账户当日用量估算，独立于分级降级配置。
+# REQUEST_LIMIT = "0"                   # 0 关闭，例 90000 表示达到 9 万次后暂停双站
+# QUOTA_ACCOUNT_DAILY_LIMIT = "100000"  # 与播放站 WORKERS_DAILY_REQUEST_LIMIT 一致
+
+# 可选，绑定同一账户已配置 Analytics 的新版播放站 Worker，供分级降级和请求限额使用。
+# [[services]]
+# binding = "QUOTA_SERVICE"
+# service = "iwara"

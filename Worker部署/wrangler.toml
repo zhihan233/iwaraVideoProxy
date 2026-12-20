@@ -27,10 +27,10 @@ invocation_logs = true
 # NOTICE_API_CACHE_TTL_SECONDS = "300"
 # FORCE_PLAYBACK_MODE = "proxy" # 可选：proxy或direct；留空时可按请求量自动判断
 # CF_ACCOUNT_TAG = "" # Cloudflare账户ID
-# CF_WORKER_SCRIPT_NAME = "iwara-proxy" # Worker脚本名称
+# 按账户累计所有 Worker 的请求量，自动判断时请留空 FORCE_PLAYBACK_MODE。
 # WORKERS_DAILY_REQUEST_LIMIT = "100000"
-# DIRECT_MODE_REMAINING_REQUESTS_THRESHOLD = "10000"
-# PLAYBACK_MODE_CACHE_TTL_SECONDS = "90" # 代理模式下的请求量判断缓存
+# DIRECT_MODE_REMAINING_REQUESTS_THRESHOLD = "25000"
+# PLAYBACK_MODE_CACHE_TTL_SECONDS = "90" # 账户用量查询间隔（秒）
 # NEW_SITE_URL = "" # 进入直连模式时展示的备用站点
 
 # Iwara Token 和自动登录凭据使用 Cloudflare Secret

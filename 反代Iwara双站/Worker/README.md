@@ -163,6 +163,7 @@ npx wrangler deploy
 | `EXTRA_HOSTS` | 空 | 额外允许反代的主机，逗号分隔 |
 | `BLOCK_HOSTS` | 空 | 追加拦截的主机，逗号分隔 |
 | `NO_AD_BLOCK` | `0` | 设为 `1` 关闭广告域名拦截和广告容器隐藏 |
+| `BLOCK_DART` | `0` | 纯网页站点可设为 `1` 拒绝以 Dart/ 开头的 User-Agent。Worker 入口拒绝仍计入调用量，优先在 WAF 拦截 |
 | `ANIME4K` | `1` | 设为 `0` 关闭 4K 功能并隐藏按钮 |
 | `ALLOW_ANY_HOST` | `0` | 设为 `1` 允许任意目标主机；不建议开启，会变成开放代理 |
 | `LOGIN_COOLDOWN` | `30` | 登录被上游限流后的冷却秒数；`0` 关闭冷却 |
@@ -171,6 +172,49 @@ npx wrangler deploy
 | `LOGIN_STRIP_HEADERS` | `origin,referer`（仅主站入口） | 登录请求移除哪些头：`origin` / `referer` / `origin,referer`；`all` 等同两者，`none` 关闭 |
 | `FIX_FORMATJS_CRASH` | `1` | 兜底上游 react-intl 空 id 断言导致的整页 Crash；`0` 关闭 |
 | `DEBUG` | `0` | 设为 `1` 输出调试日志 |
+
+## 浏览器缓存
+
+在 Worker 控制台的「变量和机密」中添加文本变量，或在 Wrangler 的 `[vars]` 中配置。部署后可访问 `/_iwara-proxy/version` 核对 `browserCacheSeconds` 和分级配置。
+
+| 变量 | 默认秒数 | 适用资源 |
+| --- | ---: | --- |
+| `STATIC_CACHE_TTL_SECONDS` | 7776000 | 文件名带哈希的 JS、CSS，90 天 |
+| `THUMBNAIL_CACHE_TTL_SECONDS` | 2592000 | 公开缩略图，30 天 |
+| `AVATAR_CACHE_TTL_SECONDS` | 604800 | 公开头像，7 天 |
+| `AD_CACHE_TTL_SECONDS` | 86400 | Worker 拦截广告返回的 204，1 天 |
+| `ANIME4K_CACHE_TTL_SECONDS` | 31536000 | 带内容版本的 Anime4K 模块，365 天 |
+
+缓存时间可填 0～31536000 的整数，0 表示对符合条件的响应下发 `no-store`。留空或格式错误时使用默认值。带查询参数的上游资源、带 Authorization 的请求、设置 Cookie 或上游明确限制缓存的响应沿用原处理逻辑。HTML 和改写后的 API JSON 继续使用 `no-store`。
+
+文件哈希改变后，浏览器会请求新地址。同一地址替换头像、缩略图或改写后的脚本时，用户可能在缓存到期后才看到更新。缩短配置时间只影响后续响应。排查时可以在开发者工具中禁用缓存后刷新。
+
+## 账户额度保护
+
+在控制台添加名为 `QUOTA_SERVICE` 的服务绑定，目标选择同账户的新版播放站 Worker。播放站需启用 Analytics 并将 `FORCE_PLAYBACK_MODE` 留空。使用 Wrangler 部署时，请在 `wrangler.toml` 中保留该绑定和已设置的环境变量。
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `QUOTA_PROTECTION` | `1` | 设为 `0` 关闭双站分级降级 |
+| `QUOTA_THRESHOLDS` | `85,90,95` | 三个整数为账户当日已用百分比，分别控制头像直连和缩略图懒加载、缩略图直连、视频流直连 |
+| `QUOTA_CHECK_INTERVAL_SECONDS` | `90` | 双站读取播放站用量的间隔，10～3600 秒。播放站本身的查询间隔由 `PLAYBACK_MODE_CACHE_TTL_SECONDS` 控制 |
+
+每档可填 1～100，启用的档位必须递增。填 0 可单独关闭该档，例如 `85,90,0` 保留图片降级并让视频始终走反代。`0,0,0` 关闭全部降级。格式或顺序错误时整组恢复默认值。
+
+双站在加载页面、视频列表或详情时检查用量。已打开的新版页面会在下次通过 fetch 获取视频列表或详情时同步新阈值，对随后加载的资源生效。直连需要浏览器可以访问源站，部分源站会限制 4K 读取画面。未绑定或查询失败时使用常规反代。可在版本接口查看 `quotaServiceBound`、`quotaProtection`、`quotaThresholds` 和 `quotaCheckSeconds`。
+
+### 请求限额
+
+| 变量 | 默认值 | 说明 |
+| --- | ---: | --- |
+| `REQUEST_LIMIT` | `0` | 账户当日累计请求数的停服阈值，设为 `0` 关闭 |
+| `QUOTA_ACCOUNT_DAILY_LIMIT` | `100000` | 与播放站的 `WORKERS_DAILY_REQUEST_LIMIT` 保持一致，用于把服务绑定返回的用量比例换算为次数 |
+
+例如将 `REQUEST_LIMIT` 设为 `90000`，当账户当日累计用量估算达到 9 万次时，两个反代入口暂停响应正常业务并返回 HTTP 503。停服提示会显示设定的限额、下次北京时间 08:00 的重置日期，并提示避免频繁刷新。API 返回相同提示、`requestLimit`、UTC 格式的 `resetAt` 和 `Retry-After` 重试间隔。北京时间每天早上 8 点（UTC 零点）重新判断额度。请求限额独立于分级降级，启用后它需要 `QUOTA_SERVICE` 服务绑定及播放站可用的 Analytics 查询。
+
+限额启用期间，若用量暂时无法查询，服务暂停并提示稍后重试。版本接口 `/_iwara-proxy/version` 可查看 `requestLimit`、`requestLimitState` 和 `estimatedAccountRequests`。关闭限额或提高阈值后按新值判断。已检测到停服阈值的实例在当日保留用量最高值，减少采样波动导致的反复开关。
+
+Cloudflare Analytics 存在采样、缓存和统计延迟，各节点的暂停时间可能有差异。请求一旦进入 Worker，即使返回 503 仍占用请求额度。可搭配 WAF 提前拦截并为账户其他服务预留较多请求量。浏览器已经缓存的资源和已开始的媒体传输仍可使用。
 
 ## 关于 Cloudflare 人机验证
 

@@ -570,6 +570,15 @@ await testAsync('version endpoint reports deployed config without hitting upstre
     const data = JSON.parse(await res.text());
     assert.equal(data.version, packageVersion);
     assert.equal(data.anime4k, true);
+    assert.deepEqual(data.browserCacheSeconds, {
+      static: 7776000, thumbnail: 2592000, avatar: 604800, ad: 86400, anime4k: 31536000,
+    });
+    assert.deepEqual(data.quotaThresholds, [85, 90, 95]);
+    assert.equal(data.quotaProtection, false);
+    assert.equal(data.quotaCheckSeconds, 90);
+    assert.equal(data.requestLimit, 0);
+    assert.equal(data.quotaAccountDailyLimit, 100000);
+    assert.equal(data.requestLimitState, 'disabled');
     assert.equal(data.siteHost, 'www.iwara.tv');
     assert.deepEqual(data.loginSpoofHeaders, []);
     assert.deepEqual(data.loginStripHeaders, ['origin', 'referer']);
@@ -600,6 +609,8 @@ await testAsync('Anime4K defaults on, loads a local hashed module and respects t
     assert.equal(response.status, 200);
     assert.match(response.headers.get('content-type'), /javascript/);
     assert.match(response.headers.get('cache-control'), /immutable/);
+    const disabledCache = await handleRequest(asset(), { ...dualEnv, ANIME4K_CACHE_TTL_SECONDS: '0' });
+    assert.equal(disabledCache.headers.get('cache-control'), 'no-store');
     const source = await response.text();
     const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
     assert.equal(modulePath, '/_iwara-proxy/anime4k.js?v=' + hash);
@@ -782,6 +793,206 @@ await testAsync('text ranges and stale validators retry once, while video ranges
     assert.equal(video.headers.get('etag'), '"video"');
     assert.deepEqual(new Uint8Array(await video.arrayBuffer()), bytes);
   });
+});
+
+await testAsync('website-only mode rejects Dart locally and only caches eligible assets', async () => {
+  let calls = 0;
+  await withUpstream(async url => {
+    calls++;
+    const headers = { 'content-type': url.includes('/image/') ? 'image/jpeg' : 'application/javascript' };
+    if (url.includes('session')) headers['set-cookie'] = 'session=test';
+    if (url.includes('private')) headers['cache-control'] = 'private, no-store';
+    return new Response('fixture', { headers });
+  }, async () => {
+    const get = (path, headers = {}) => handleRequest(new Request(proxyOrigin + path, { headers }), { BLOCK_DART: '1' });
+    assert.equal((await get('/p/apiq.iwara.tv/videos', { 'user-agent': 'Dart/3.13 (dart:io)' })).status, 403);
+    assert.equal(calls, 0);
+    const ttl = async (path, headers) => (await get(path, headers)).headers.get('cache-control');
+    assert.equal(await ttl('/main.12345678.js'), 'private, max-age=7776000');
+    assert.equal(await ttl('/static/styles.aacbdef0.css'), 'private, max-age=7776000');
+    assert.equal(await ttl('/main.js'), 'no-store');
+    assert.equal(await ttl('/main.12345678.js?session=1'), 'no-store');
+    assert.equal(await ttl('/private.12345678.js'), 'no-store');
+    assert.equal(await ttl('/session.12345678.js'), 'no-store');
+    assert.equal(await ttl('/p/i.iwara.tv/image/thumbnail/test'), 'private, max-age=2592000');
+    assert.equal(await ttl('/p/i.iwara.tv/image/avatar/test'), 'private, max-age=604800');
+    assert.equal(await ttl('/p/i.iwara.tv/image/thumbnail/test?hash=example'), null);
+    assert.equal(await ttl('/p/i.iwara.tv/image/thumbnail/test', { authorization: 'Bearer test' }), null);
+    const env = { STATIC_CACHE_TTL_SECONDS: '900', THUMBNAIL_CACHE_TTL_SECONDS: '0',
+      AVATAR_CACHE_TTL_SECONDS: '120', AD_CACHE_TTL_SECONDS: '0' };
+    const custom = async path => (await handleRequest(new Request(proxyOrigin + path), env)).headers.get('cache-control');
+    assert.equal(await custom('/main.12345678.js'), 'private, max-age=900');
+    assert.equal(await custom('/p/i.iwara.tv/image/thumbnail/test'), 'no-store');
+    assert.equal(await custom('/p/i.iwara.tv/image/avatar/test'), 'private, max-age=120');
+    assert.equal(await custom('/p/service.iwara.tv/ad'), 'no-store');
+  });
+});
+
+test('invalid cache and quota variables fall back to defaults', () => {
+  const config = getConfig({
+    STATIC_CACHE_TTL_SECONDS: '10days', AVATAR_CACHE_TTL_SECONDS: '', THUMBNAIL_CACHE_TTL_SECONDS: '-1',
+    ANIME4K_CACHE_TTL_SECONDS: '31536001', AD_CACHE_TTL_SECONDS: '1.5', QUOTA_CHECK_INTERVAL_SECONDS: '9',
+  });
+  assert.deepEqual(config.browserCache, getConfig().browserCache);
+  assert.equal(config.quotaCheckSeconds, 90);
+  for (const value of ['80,70,90', '75,,95', '0,90,101', '80,80,90', '1,2']) {
+    assert.deepEqual(getConfig({ QUOTA_THRESHOLDS: value }).quotaThresholds, [85, 90, 95]);
+  }
+});
+
+await testAsync('custom quota stages use cached usage and can be disabled separately', async () => {
+  let calls = 0;
+  const QUOTA_SERVICE = { async fetch() { calls++; return Response.json({ fraction: 0.91 }); } };
+  await withUpstream(async () => Response.json({ results: [] }), async () => {
+    const level = async env => {
+      const request = new Request(proxyOrigin + '/p/apiq.iwara.tv/videos');
+      const response = await handleRequest(request, { QUOTA_SERVICE, ...env });
+      return response.headers.get('x-iwara-quota-level');
+    };
+    assert.equal(await level({ QUOTA_PROTECTION: '0' }), '0');
+    assert.equal(await level({ QUOTA_THRESHOLDS: '0,0,0' }), '0');
+    assert.equal(calls, 0);
+    assert.equal(await level({ QUOTA_THRESHOLDS: '80, 91, 0' }), '91');
+    assert.equal(await level({ QUOTA_THRESHOLDS: '0,92,99' }), '0');
+    assert.equal(await level({ QUOTA_THRESHOLDS: '0,0,90' }), '90');
+    assert.equal(calls, 1);
+  });
+});
+
+await testAsync('an open page follows updated thresholds and returns to proxy when disabled', async () => {
+  const vm = await import('node:vm');
+  const location = new URL(proxyOrigin + '/video/id');
+  const env = { QUOTA_SERVICE: { fetch: async () => Response.json({ fraction: 0.99 }) } };
+  const ctx = vm.createContext({
+    location, URL, Request, Response, Headers, addEventListener() {},
+    Element: class { setAttribute(key, value) { this[key] = value; } },
+    fetch: input => handleRequest(new Request(new URL(input, location)), env),
+  });
+  ctx.window = ctx;
+  vm.runInContext(buildClientPatch({ ...getConfig(env), pressure: 95 }), ctx);
+  const video = new ctx.Element();
+  video.tagName = 'VIDEO';
+  const src = '/p/test.iwara.tv/view?hash=x';
+  await withUpstream(async () => Response.json({ results: [] }), async () => {
+    video.setAttribute('src', src);
+    assert.equal(video.src, 'https://test.iwara.tv/view?hash=x');
+    env.QUOTA_THRESHOLDS = '85,96,0';
+    await ctx.fetch('/p/apiq.iwara.tv/videos');
+    video.setAttribute('src', src);
+    assert.equal(video.src, src);
+    env.QUOTA_THRESHOLDS = '0,0,80';
+    await ctx.fetch('/p/apiq.iwara.tv/video/id');
+    video.setAttribute('src', src);
+    assert.equal(video.src, 'https://test.iwara.tv/view?hash=x');
+    env.QUOTA_PROTECTION = '0';
+    await ctx.fetch('/p/apiq.iwara.tv/videos');
+    video.setAttribute('src', src);
+    assert.equal(video.src, src);
+  });
+});
+
+await testAsync('quota service updates the browser level, caches decisions and fails open', async () => {
+  for (const [fraction, expected] of [[0.7, 0], [0.85, 85], [0.9, 90], [0.95, 95], [null, 0]]) {
+    let calls = 0;
+    const QUOTA_SERVICE = { async fetch(url) {
+      assert.equal(url, 'https://quota.internal/usage');
+      calls++;
+      return Response.json({ fraction });
+    } };
+    await withUpstream(async () => Response.json({ results: [] }), async () => {
+      for (const path of ['/videos?sort=trending', '/video/id']) {
+        const request = new Request(proxyOrigin + '/p/apiq.iwara.tv' + path);
+        const response = await handleRequest(request, { QUOTA_SERVICE });
+        assert.equal(response.headers.get('x-iwara-quota-level'), String(expected));
+      }
+      assert.equal(calls, 1);
+    });
+  }
+});
+
+await testAsync('request limit stops both sites independently of degradation and resets at UTC midnight', async () => {
+  const originalNow = Date.now;
+  let now = Date.parse('2026-12-21T23:58:00Z');
+  let fraction = 0.49999;
+  let calls = 0;
+  let upstreamCalls = 0;
+  const env = {
+    ...dualEnv, REQUEST_LIMIT: '50000', QUOTA_PROTECTION: '0', QUOTA_CHECK_INTERVAL_SECONDS: '10',
+    QUOTA_SERVICE: { async fetch() { calls++; return Response.json({ fraction }); } },
+  };
+  const get = (path, options = {}, overridden = env) =>
+    handleRequest(new Request(proxyOrigin + path, options), overridden);
+  Date.now = () => now;
+  try {
+    await withUpstream(async () => { upstreamCalls++; return Response.json({ results: [] }); }, async () => {
+      assert.equal((await get('/p/apiq.iwara.tv/videos')).status, 200);
+      assert.equal(upstreamCalls, 1);
+      now += 11000;
+      fraction = 0.5;
+      const home = await get('/', { headers: { accept: 'text/html' } });
+      assert.equal(home.status, 503);
+      assert.match(home.headers.get('content-type'), /text\/html/);
+      const notice = await home.text();
+      assert.match(notice, /今日请求限额已用完/);
+      assert.match(notice, /50,000 次上限/);
+      assert.match(notice, /北京时间 2026-12-22 08:00/);
+      assert.match(notice, /避免频繁刷新/);
+      assert.match(notice, /rel="icon" href="data:,"/);
+      assert.doesNotMatch(notice, /<script|http-equiv="refresh"/i);
+      assert.equal(home.headers.get('retry-after'), '109');
+      assert.equal(home.headers.get('cache-control'), 'no-store');
+      const paths = ['/', '/p/apiq.iwara.tv/videos', '/p/filesq.iwara.tv/view?hash=x',
+        '/p/i.iwara.tv/image/thumbnail/id', '/_iwara-proxy/login', '/_iwara-proxy/anime4k.js', '/service-worker.js'];
+      for (const path of paths) {
+        const blocked = await handleRequest(new Request('https://ai-proxy.example.com' + path), env);
+        assert.equal(blocked.status, 503, path);
+        const error = await blocked.json();
+        assert.equal(error.code, 'request_limit_reached');
+        assert.equal(error.requestLimit, 50000);
+        assert.equal(error.resetAt, '2026-12-22T00:00:00.000Z');
+        assert.equal(error.retryAfter, 109);
+        assert.match(error.error, /50,000.*北京时间 2026-12-22 08:00.*避免频繁刷新/);
+      }
+      assert.equal((await get('/p/api.iwara.tv/user/login', { method: 'POST', body: '{}' })).status, 503);
+      assert.equal(await (await get('/', { method: 'HEAD' })).text(), '');
+      const state = await (await get('/_iwara-proxy/version')).json();
+      assert.equal(state.requestLimitState, 'reached');
+      assert.equal(state.estimatedAccountRequests, 50000);
+      now += 11000;
+      fraction = 0.49;
+      assert.equal((await get('/')).status, 503);
+      assert.equal(calls, 2);
+      assert.equal(upstreamCalls, 1);
+      assert.equal((await get('/p/apiq.iwara.tv/videos', {}, { ...env, REQUEST_LIMIT: '0' })).status, 200);
+      now = Date.parse('2026-12-22T00:00:01Z');
+      fraction = 0.01;
+      assert.equal((await get('/')).status, 200);
+      assert.equal(calls, 3);
+      assert.equal(upstreamCalls, 3);
+    });
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+await testAsync('request limit handles custom account size and unavailable usage', async () => {
+  const env = { REQUEST_LIMIT: '40000', QUOTA_ACCOUNT_DAILY_LIMIT: '50000', QUOTA_PROTECTION: '0' };
+  const get = (overridden = {}) => handleRequest(new Request(proxyOrigin + '/p/apiq.iwara.tv/videos'), { ...env, ...overridden });
+  await withUpstream(async () => { throw new Error('paused service must not fetch upstream'); }, async () => {
+    assert.equal((await get()).status, 503);
+    const unavailable = await get({ QUOTA_SERVICE: { fetch: async () => Response.json({ fraction: null }) } });
+    const error = await unavailable.json();
+    assert.equal(error.code, 'quota_unavailable');
+    assert.match(error.error, /暂时无法确认/);
+    assert.equal(error.resetAt, undefined);
+    assert.equal(unavailable.headers.get('retry-after'), '30');
+    resetRuntimeState();
+    const blocked = await get({ QUOTA_SERVICE: { fetch: async () => Response.json({ fraction: 0.8 }) } });
+    assert.equal((await blocked.json()).code, 'request_limit_reached');
+  });
+  for (const value of ['-1', '1.5', '100000requests', '9007199254740992']) {
+    assert.equal(getConfig({ REQUEST_LIMIT: value }).requestLimit, 0);
+  }
 });
 
 await testAsync('client patch resolves API base paths and forwards Request bodies and ranges', async () => {
@@ -972,6 +1183,16 @@ await testAsync('client patch toasts on protocol-relative login errors and mount
   });
   await ctx.fetch('//api.iwara.tv/user/login', { method: 'POST' });
   assert.match(collectText(doc.getElementById('iwara-proxy-toast')), /拦截|人机验证/);
+
+  // 已打开的页面也应显示服务端给出的限额与恢复时间。
+  const quotaMessage = '当前账户用量已达到设定的 50,000 次上限。请在北京时间 2026-12-22 08:00 额度重置后再访问。';
+  nextResponse = () => new Response(JSON.stringify({ code: 'request_limit_reached', error: quotaMessage }), {
+    status: 503,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'x-iwara-proxy-error': 'request_limit_reached' },
+  });
+  const paused = await ctx.fetch('/p/apiq.iwara.tv/videos');
+  assert.equal((await paused.json()).error, quotaMessage);
+  assert.equal(collectText(doc.getElementById('iwara-proxy-toast')), quotaMessage);
 
   // 4) SPA 路由切到 /login 后动态渲染表单：必须跳过顶部搜索栏 .header__search，挂到密码表单的 Submit 按钮紧右侧
   locationObj.pathname = '/login';

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Iwara 视频反代加速播放
 // @namespace    https://github.com/Iskongkongyo/iwaraVideoProxy
-// @version      1.3.9
+// @version      1.3.10
 // @description  在 Iwara 原生播放器中切换官方/反代线路，支持 MSE、Range 和 Seek，并可用 4K 按钮开启 Anime4K 实时渲染。
 // @author       流萤可爱捏
 // @match        https://www.iwara.tv/*
@@ -114,6 +114,10 @@
   // 兼容仍会二次解码的旧版反代，保留签名中的 %2F、%3D 等转义。
   function buildProxyUrl(host, officialUrl) {
     return 'https://' + host + '/view?url=' + encodeURIComponent(encodeURIComponent(officialUrl));
+  }
+
+  function shouldStopProxyRetry(status) {
+    return [400, 401, 403, 404, 410, 429].includes(status);
   }
 
   function delay(ms) {
@@ -1098,7 +1102,7 @@
             }
             return;
           }
-          if (error.rangeUnsupported || error.status === 200 ||
+          if (error.rangeUnsupported || error.status === 200 || shouldStopProxyRetry(error.status) ||
               (!this.proxyHost && error.status >= 400 && error.status < 500)) {
             this._fatal(error);
             return;
@@ -1728,6 +1732,13 @@
     _startProxy(officialUrl, startTime, operation) {
       const source = getSourceByKey(this.mode);
       if (!source.host || operation !== this.operationId) return;
+      const expires = new URL(officialUrl).searchParams.getAll('expires');
+      if (expires.length !== 1 || !/^[0-9]+$/.test(expires[0]) ||
+          !Number.isSafeInteger(Number(expires[0])) || Number(expires[0]) <= Date.now() / 1000) {
+        this.switchSource('official');
+        layer.show('播放链接已失效，请刷新视频页面获取新链接', false, 5000);
+        return;
+      }
       const player = this.player;
       const route = location.pathname;
       const autoPlay = !player.paused() || !!player.autoplay();
@@ -1812,6 +1823,11 @@
         proxy.stop();
         this.active = null;
         if (externalOfficial()) return;
+        if (shouldStopProxyRetry(error?.status)) {
+          this.switchSource('official');
+          layer.show('反代返回 HTTP ' + error.status + '，已停止重试并恢复官方线路', false, 5000);
+          return;
+        }
         log('MSE 失败，尝试原生反代：', error && error.message || error);
         native = new NativeProxy(player, source.host, officialUrl, {
           corsForRendering: quality4k.enabled,

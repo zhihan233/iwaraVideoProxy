@@ -10,7 +10,7 @@ const DEFAULT_NOTICE_API_URL = ''; // 设置通知接口URL
 const DEFAULT_NEW_SITE_URL = ''; // 设置请求数接近免费计划上限时引导访问的新网站
 const BACKEND_TOKEN_STATUS_RETRY_AFTER_SECONDS = 86400; // 前端请求检测后端Token有效期间隔(单位秒，默认1天，后端未设置token生效)
 const WORKERS_FREE_DAILY_REQUEST_LIMIT = 100000; // Cloudflare Workers Free 每日请求数限制
-const DIRECT_MODE_REMAINING_REQUESTS_THRESHOLD = 10000; // 当日剩余请求数低于等于该值时切换到直连模式
+const DIRECT_MODE_REMAINING_REQUESTS_THRESHOLD = 25000; // 给同账户的其他服务预留请求量
 const PLAYBACK_MODE_CACHE_TTL_SECONDS = 90; // 代理模式下的请求量检查间隔（秒）
 const NOTICE_API_CACHE_TTL_SECONDS = 300; // 通知接口缓存时长（秒）
 const IWARA_LOGIN_URL = 'https://api.iwara.tv/user/login';
@@ -77,7 +77,6 @@ function getPlaybackModeConfig(env) {
 		manualModeRaw: pickEnvOrDefault(env?.FORCE_PLAYBACK_MODE, ''),
 		accountTag: pickEnvOrDefault(env?.CF_ACCOUNT_TAG, ''),
 		apiToken: pickEnvOrDefault(env?.CF_ANALYTICS_API_TOKEN, ''),
-		scriptName: pickEnvOrDefault(env?.CF_WORKER_SCRIPT_NAME, ''),
 		newSiteUrl: normalizeHttpUrl(pickEnvOrDefault(env?.NEW_SITE_URL, DEFAULT_NEW_SITE_URL)),
 		dailyLimit: Number.isFinite(dailyLimitValue) && dailyLimitValue > 0 ? dailyLimitValue : WORKERS_FREE_DAILY_REQUEST_LIMIT,
 		remainingThreshold: Number.isFinite(thresholdValue) && thresholdValue >= 0 ? thresholdValue : DIRECT_MODE_REMAINING_REQUESTS_THRESHOLD,
@@ -504,7 +503,7 @@ function getUtcDayRange(now = new Date()) {
 }
 
 function buildPlaybackModeCacheKey(config, dayKey) {
-	const key = new URL('https://playback-mode-cache.internal/v2/' + encodeURIComponent(config.scriptName));
+	const key = new URL('https://playback-mode-cache.internal/v3/account');
 	key.searchParams.set('account', config.accountTag);
 	key.searchParams.set('day', dayKey);
 	key.searchParams.set('limit', config.dailyLimit);
@@ -524,9 +523,9 @@ async function readCachedPlaybackMode(cacheKey) {
 async function shouldRedirectVideo(env) {
 	const config = getPlaybackModeConfig(env);
 	if (config.manualModeRaw) return config.manualMode === 'direct';
-	if (!config.accountTag || !config.apiToken || !config.scriptName) return false;
-	const cached = await readCachedPlaybackMode(buildPlaybackModeCacheKey(config, getUtcDayRange().dayKey));
-	return cached?.mode === 'direct';
+	if (!config.accountTag || !config.apiToken) return false;
+	const state = await getPlaybackModeBootstrap(env, { signal: AbortSignal.timeout(2500) });
+	return state.mode === 'direct';
 }
 
 function buildNoticeCacheKey(apiUrl) {
@@ -546,11 +545,10 @@ function normalizeNoticeBootstrap(data) {
 
 async function queryWorkerRequestsToday(config, signal) {
 	const range = getUtcDayRange();
-	const query = `query GetWorkersAnalytics($accountTag: string, $datetimeStart: string, $datetimeEnd: string, $scriptName: string) {
+	const query = `query GetWorkersAnalytics($accountTag: string, $datetimeStart: string, $datetimeEnd: string) {
 		viewer {
 			accounts(filter: { accountTag: $accountTag }) {
-				workersInvocationsAdaptive(limit: 100, filter: {
-					scriptName: $scriptName,
+				workersInvocationsAdaptive(limit: 1, filter: {
 					datetime_geq: $datetimeStart,
 					datetime_leq: $datetimeEnd
 				}) {
@@ -572,8 +570,7 @@ async function queryWorkerRequestsToday(config, signal) {
 			variables: {
 				accountTag: config.accountTag,
 				datetimeStart: range.startIso,
-				datetimeEnd: range.nowIso,
-				scriptName: config.scriptName
+				datetimeEnd: range.nowIso
 			}
 		})
 	});
@@ -589,7 +586,7 @@ async function queryWorkerRequestsToday(config, signal) {
 	if (!Array.isArray(rows)) {
 		throw new Error('Cloudflare Analytics API 未返回有效的请求数据');
 	}
-	const requests = rows.reduce((total, row) => total + Number(row?.sum?.requests || 0), 0);
+	const requests = rows.reduce((total, row) => total + Number(row?.sum?.requests ?? NaN), 0);
 	if (!Number.isFinite(requests) || requests < 0) {
 		throw new Error('Cloudflare Analytics API 未返回有效的请求数');
 	}
@@ -613,7 +610,7 @@ async function getPlaybackModeBootstrap(env, options = {}) {
 			newSiteUrl: config.manualMode === 'direct' ? config.newSiteUrl : ''
 		};
 	}
-	if (!config.accountTag || !config.apiToken || !config.scriptName) {
+	if (!config.accountTag || !config.apiToken) {
 		return {
 			mode: 'proxy',
 			source: 'analytics_not_configured',
@@ -629,9 +626,10 @@ async function getPlaybackModeBootstrap(env, options = {}) {
 
 	const range = getUtcDayRange();
 	const cacheKey = buildPlaybackModeCacheKey(config, range.dayKey);
-	if (!bypassCache) {
-		const cached = await readCachedPlaybackMode(cacheKey);
-		if (cached) {
+	const cached = await readCachedPlaybackMode(cacheKey);
+	if (!bypassCache && cached) {
+		// 进入直连后仅由双站的额度查询刷新统计，视频分段复用当日决定。
+		if (!options.refreshUsage || Date.now() - Date.parse(cached.checkedAt) < config.cacheTtlSeconds * 1000) {
 			return {
 				...cached,
 				cacheHit: true,
@@ -644,7 +642,10 @@ async function getPlaybackModeBootstrap(env, options = {}) {
 	try {
 		const usage = await queryWorkerRequestsToday(config, options.signal);
 		const estimatedRemainingRequests = Math.max(0, config.dailyLimit - usage.requests);
-		const mode = estimatedRemainingRequests <= config.remainingThreshold ? 'direct' : 'proxy';
+		const mode = cached?.mode === 'direct' || estimatedRemainingRequests <= config.remainingThreshold ? 'direct' : 'proxy';
+		if (usage.requests >= config.dailyLimit * 0.60) {
+			console.warn('[quota] 账户当日请求量估算', usage.requests, '/', config.dailyLimit);
+		}
 		const payload = {
 			mode,
 			source: 'cloudflare_graphql_analytics',
@@ -671,7 +672,8 @@ async function getPlaybackModeBootstrap(env, options = {}) {
 		} catch (_) { }
 		return payload;
 	} catch (error) {
-		return {
+		if (cached?.mode === 'direct') return cached;
+		const fallback = {
 			mode: 'proxy',
 			source: 'analytics_error',
 			requestLimit: config.dailyLimit,
@@ -682,8 +684,15 @@ async function getPlaybackModeBootstrap(env, options = {}) {
 			notice: '',
 			newSiteUrl: '',
 			cacheHit: false,
-			error: error instanceof Error ? error.message : String(error || 'unknown_error')
+			error: '账户用量查询暂不可用'
 		};
+		// Analytics 故障时避免每个视频分段都重新发起查询。
+		try {
+			await caches.default.put(cacheKey, new Response(JSON.stringify(fallback), {
+				headers: { 'cache-control': 'public, max-age=30' }
+			}));
+		} catch (_) { }
+		return fallback;
 	}
 }
 
@@ -693,7 +702,6 @@ async function getPlaybackModeDebugInfo(env, options = {}) {
 	const missingConfig = [];
 	if (!config.accountTag) missingConfig.push('CF_ACCOUNT_TAG');
 	if (!config.apiToken) missingConfig.push('CF_ANALYTICS_API_TOKEN');
-	if (!config.scriptName) missingConfig.push('CF_WORKER_SCRIPT_NAME');
 	return {
 		mode: modeState.mode,
 		source: modeState.source,
@@ -710,7 +718,7 @@ async function getPlaybackModeDebugInfo(env, options = {}) {
 			manualModeRaw: config.manualModeRaw,
 			manualMode: config.manualMode,
 			hasAccountTag: !!config.accountTag,
-			scriptName: config.scriptName,
+			scope: 'account',
 			newSiteUrl: config.newSiteUrl,
 			hasApiToken: !!config.apiToken,
 			dailyLimit: config.dailyLimit,
@@ -985,6 +993,12 @@ export class OnlineCounterDurableObject {
 export default {
 	async fetch(request, env) {
 		const url = new URL(request.url);
+		// 只向服务绑定提供用量比例，站点域名不提供此入口。
+		if (url.hostname === 'quota.internal' && url.pathname === '/usage' && request.method === 'GET') {
+			const state = await getPlaybackModeBootstrap(env, { refreshUsage: true, signal: AbortSignal.timeout(2500) });
+			const used = state.estimatedUsedRequests;
+			return jsonResponse({ fraction: used === null ? null : used / state.requestLimit });
+		}
 		if (url.pathname === '/favicon.ico' && (request.method === 'GET' || request.method === 'HEAD')) {
 			return new Response(null, { status: 204, headers: { 'Cache-Control': 'public, max-age=86400' } });
 		}
@@ -4323,7 +4337,7 @@ const PAGE_STYLE = `
 
 function renderHtml(env, paths) {
 	const config = getPlaybackModeConfig(env);
-	const automatic = !config.manualModeRaw && config.accountTag && config.apiToken && config.scriptName;
+	const automatic = !config.manualModeRaw && config.accountTag && config.apiToken;
 	const playbackMode = automatic ? 'auto' : config.manualMode;
 	const onlinePresence = !!getOnlineCounterStub(env);
 	return `
@@ -5091,10 +5105,6 @@ const PLAYER_CLIENT = `
 
 			function buildPlaybackResourceUrl(videoUrl) {
 				return playbackMode === 'direct' ? videoUrl : ('/view?url=' + encodeURIComponent(videoUrl));
-			}
-
-			function buildDownloadResourceUrl(videoUrl) {
-				return videoUrl ? buildPlaybackResourceUrl(videoUrl) : '';
 			}
 
 			function notifyPlaybackModeIfNeeded(modeState, retryCount = 0) {
@@ -6012,8 +6022,11 @@ const PLAYER_CLIENT = `
 
 			// 下载当前视频
 			btnDownload.addEventListener('click', () => {
-				const downloadUrl = buildDownloadResourceUrl(currentVideoUrl);
-				if (!downloadUrl) return;
+				if (!currentVideoUrl) return;
+				if (!isAllowedViewSourceUrl(currentVideoUrl)) {
+					return swalAlert('播放链接已失效，请重新播放后下载。');
+				}
+				const downloadUrl = buildPlaybackResourceUrl(currentVideoUrl);
 				const a = document.createElement('a');
 				a.href = downloadUrl;
 				a.download = currentVideoName || 'video.mp4';
@@ -6187,7 +6200,6 @@ const PLAYER_CLIENT = `
 						}
 					}
 					const fileUrl = new URL(data.fileUrl);
-					const filehash = fileUrl.searchParams.get('hash');
 					const fileExpires = fileUrl.searchParams.get('expires');
 					const inputString = data.file.id + '_' + fileExpires + '_mSvL05GfEmeEmsEYfGCnVpEjYgTJraJN';
 
@@ -6238,7 +6250,7 @@ const PLAYER_CLIENT = `
 					// 获取实际播放链接
 					showLoading('正在获取实际播放链接...');
 
-					const res2 = await fetch(fileUrl.pathname + '?expires=' + fileExpires + '&hash=' + filehash +
+					const res2 = await fetch(fileUrl.pathname + fileUrl.search +
 						'&download=' + encodeURIComponent('Iwara - ' + data.title + ' [' + data.id + '].' + data
 							.file.mime.replace('video/', '')), {
 						headers: {
@@ -6269,10 +6281,11 @@ const PLAYER_CLIENT = `
 						const { playback } = await bootstrapReady;
 						playbackMode = playback?.mode === 'direct' ? 'direct' : 'proxy';
 					}
-					currentVideoUrl = 'https:' + resolvedVideoPath;
-					if (!isAllowedViewSourceUrl(currentVideoUrl)) {
-						return swalAlert('播放链接不符合安全规则，已拦截！');
+					const candidate = resolvedVideoPath.startsWith('//') ? 'https:' + resolvedVideoPath : resolvedVideoPath;
+					if (!isAllowedViewSourceUrl(candidate)) {
+						return swalAlert('播放链接已失效或格式不正确，请重新获取视频。');
 					}
+					currentVideoUrl = candidate;
 					const finalUrl = buildPlaybackResourceUrl(currentVideoUrl);
 					loadPlaybackVideo(finalUrl, getStartTimeForPlayback());
 
@@ -6379,12 +6392,14 @@ const PLAYER_CLIENT = `
 					const protocol = String(u.protocol || '').toLowerCase();
 					const host = String(u.hostname || '').toLowerCase();
 					const pathname = String(u.pathname || '');
-					const query = String(u.search || '');
 					const protocolOk = protocol === 'http:' || protocol === 'https:';
 					const hostOk = /^[a-z0-9-]+\\.iwara\\.tv$/i.test(host);
 					const pathOk = pathname === '/view';
-					const queryOk = query.length > 1;
-					return protocolOk && hostOk && pathOk && queryOk;
+					const expires = u.searchParams.getAll('expires');
+					const timestamp = Number(expires[0]);
+					return protocolOk && hostOk && pathOk && !u.username && !u.password && !u.port && !u.hash &&
+						expires.length === 1 && /^[0-9]+$/.test(expires[0]) &&
+						Number.isSafeInteger(timestamp) && timestamp > Math.floor(Date.now() / 1000);
 				} catch {
 					return false;
 				}

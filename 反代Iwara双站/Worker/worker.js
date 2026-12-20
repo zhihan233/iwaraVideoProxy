@@ -15,11 +15,13 @@
 const PREFIX = '/p/';
 const LOCAL_LOGIN_PATH = '/_iwara-proxy/login';
 const LOCAL_VERSION_PATH = '/_iwara-proxy/version';
-const WORKER_VERSION = '1.6.0';
+const WORKER_VERSION = '1.6.4';
 const ANIME4K_PATH = '/_iwara-proxy/anime4k.js';
 const LOGIN_API_PATH = '/user/login';
 const LOGIN_COOLDOWN_DEFAULT = 30;
 const MAX_ERROR_BODY = 32 * 1024;
+const DAY_SECONDS = 86400;
+const DEFAULT_QUOTA_THRESHOLDS = [85, 90, 95];
 
 // 仅作用于单个 Worker isolate：登录被上游 429 后按站点分别短暂跳过重复请求，
 // 避免主站 1015 冷却连带拦住同一 Worker 下的 AI 站。
@@ -40,6 +42,7 @@ function setLoginCooldown(siteHost, retryAfterSec, reason) {
 
 function resetRuntimeState() {
   loginCooldownMap.clear();
+  quotaSample = null;
 }
 
 const AD_HOSTS = [
@@ -179,6 +182,27 @@ function parseSiteHostMap(value) {
   return map;
 }
 
+function boundedInteger(value, fallback, min, max) {
+  const raw = String(value ?? '').trim();
+  const n = Number(raw);
+  return /^\d+$/.test(raw) && n >= min && n <= max ? n : fallback;
+}
+
+function seconds(value, fallback, min = 0, max = 365 * DAY_SECONDS) {
+  return boundedInteger(value, fallback, min, max);
+}
+
+function parseQuotaThresholds(value) {
+  const fields = String(value ?? '').split(',').map(item => item.trim());
+  if (fields.length !== 3 || !fields.every(item => /^\d{1,3}$/.test(item))) return DEFAULT_QUOTA_THRESHOLDS;
+  const levels = fields.map(Number);
+  const enabled = levels.filter(level => level > 0);
+  if (enabled.some((level, i) => level > 100 || (i > 0 && level <= enabled[i - 1]))) {
+    return DEFAULT_QUOTA_THRESHOLDS;
+  }
+  return levels;
+}
+
 function getConfig(env = {}, requestUrl = null) {
   const rawUpstream = String(env.UPSTREAM_SITE || '').trim().toLowerCase();
   const rawDomain = String(env.SITE_DOMAIN || '').trim().toLowerCase();
@@ -208,6 +232,7 @@ function getConfig(env = {}, requestUrl = null) {
   const loginSpoofHeadersRaw = parseSpoofHeaders(env.LOGIN_SPOOF_HEADERS);
   const loginSpoofSite = loginSpoofHeadersRaw.length ? loginSpoofSiteRaw : '';
   const loginSpoofHeaders = loginSpoofSite ? loginSpoofHeadersRaw : [];
+  const thresholds = parseQuotaThresholds(env.QUOTA_THRESHOLDS);
   return {
     siteHost,
     siteDomains: [...siteDomains],
@@ -221,6 +246,19 @@ function getConfig(env = {}, requestUrl = null) {
     fixFormatjs: String(env.FIX_FORMATJS_CRASH ?? '1') !== '0',
     allowAnyHost: String(env.ALLOW_ANY_HOST || '0') === '1',
     noAdBlock: String(env.NO_AD_BLOCK || '0') === '1',
+    blockDart: String(env.BLOCK_DART || '0') === '1',
+    browserCache: {
+      static: seconds(env.STATIC_CACHE_TTL_SECONDS, 90 * DAY_SECONDS),
+      thumbnail: seconds(env.THUMBNAIL_CACHE_TTL_SECONDS, 30 * DAY_SECONDS),
+      avatar: seconds(env.AVATAR_CACHE_TTL_SECONDS, 7 * DAY_SECONDS),
+      ad: seconds(env.AD_CACHE_TTL_SECONDS, DAY_SECONDS),
+      anime4k: seconds(env.ANIME4K_CACHE_TTL_SECONDS, 365 * DAY_SECONDS),
+    },
+    quotaProtection: !!env.QUOTA_SERVICE && String(env.QUOTA_PROTECTION ?? '1') !== '0' && thresholds.some(Boolean),
+    quotaThresholds: thresholds,
+    quotaCheckSeconds: seconds(env.QUOTA_CHECK_INTERVAL_SECONDS, 90, 10, 3600),
+    requestLimit: boundedInteger(env.REQUEST_LIMIT, 0, 0, Number.MAX_SAFE_INTEGER),
+    quotaAccountDailyLimit: boundedInteger(env.QUOTA_ACCOUNT_DAILY_LIMIT, 100000, 1, Number.MAX_SAFE_INTEGER),
     anime4k: String(env.ANIME4K ?? '1') !== '0',
     debug: String(env.DEBUG || '0') === '1',
   };
@@ -365,6 +403,10 @@ function buildClientPatch(config = getConfig()) {
     'var HS=' + JSON.stringify(clientHostSrc) + ';',
     'var BARE=' + JSON.stringify(bareHosts) + ';',
     'var DOMALT=' + JSON.stringify(domainAlt) + ';',
+    'var pressure=' + (config.pressure || 0) + ';',
+    'var thresholds=' + JSON.stringify(config.quotaThresholds) + ';',
+    'function reached(index){return thresholds[index]>0&&pressure>=thresholds[index];}',
+    'var blocked=' + JSON.stringify(config.noAdBlock ? [] : AD_HOSTS) + ';',
     'var proxyPath=new RegExp("^/p/(?:[a-z0-9-]+\\\\.)*(?:"+DOMALT+")(?=[/?#]|$)","i");',
     'var RX=new RegExp("^https?://"+HS+"(?::443)?(?=[/?#]|$)","i");',
     'var RX3=new RegExp("^//"+HS+"(?::443)?(?=[/?#]|$)","i");',
@@ -385,6 +427,28 @@ function buildClientPatch(config = getConfig()) {
     '  if(!m)return u;',
     '  return route(m[1].toLowerCase(),u.slice(m[0].length));',
     ' }catch(e){return u;}',
+    '}',
+    // 只在资源赋值时切换。API、登录、签名清单继续使用本站地址。
+    'function resourceUrl(element,name,value){',
+    ' var url=fix(value);',
+    ' if(typeof url!=="string")return url;',
+    ' var path=url.startsWith(location.origin+"/")?url.slice(location.origin.length):url;',
+    ' if(!path.startsWith("/p/"))return url;',
+    ' var host=path.split("/",4)[2].toLowerCase();',
+    ' var tag=element.tagName;',
+    ' if(blocked.includes(host)&&name==="src"){',
+    '  if(tag==="SCRIPT")return "data:text/javascript,void%200";',
+    '  if(tag==="IFRAME")return "about:blank";',
+    '  if(tag==="IMG")return "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";',
+    ' }',
+    ' if(pressure>0&&host==="i.iwara.tv"&&(tag==="IMG"||name==="poster")){',
+    '  var avatar=path.startsWith("/p/i.iwara.tv/image/avatar/");',
+    '  var thumb=path.startsWith("/p/i.iwara.tv/image/thumbnail/");',
+    '  if(reached(0)&&thumb&&tag==="IMG"&&!element.hasAttribute("loading"))element.loading="lazy";',
+    '  if((avatar&&reached(0))||(thumb&&reached(1)))return "https://"+path.slice(3);',
+    ' }',
+    ' if(reached(2)&&(tag==="VIDEO"||tag==="SOURCE")&&name==="src"&&/^\\/p\\/[a-z0-9-]+\\.iwara\\.tv\\/view\\?/i.test(path))return "https://"+path.slice(3);',
+    ' return url;',
     '}',
     'function apiUrl(u){',
     ' try{var parsed=new URL(u,location.href);',
@@ -426,8 +490,18 @@ function buildClientPatch(config = getConfig()) {
     ' try{',
     '  var url=u||(res&&res.url)||"";',
     '  if(!res||!apiUrl(url))return res;',
+    '  var level=res.headers.get("x-iwara-quota-level");',
+    '  if(level!==null){',
+    '   var latest=res.headers.get("x-iwara-quota-thresholds");',
+    '   if(latest)thresholds=latest.split(",").map(Number);',
+    '   pressure=Number(level)||0;',
+    '  }',
     '  var st=res.status,ct=(res.headers.get("content-type")||"").toLowerCase();',
     '  var proxyErr=res.headers.get("x-iwara-proxy-error")||"";',
+    '  if(proxyErr==="request_limit_reached"||proxyErr==="quota_unavailable"){',
+    '   var fallback=proxyErr==="request_limit_reached"?"今日请求限额已用完，请在北京时间 08:00 额度重置后访问。":"暂时无法确认账户剩余额度，请稍后重试。";',
+    '   return res.clone().json().then(function(data){toast(data&&data.error||fallback);return res;},function(){toast(fallback);return res;});',
+    '  }',
     '  if(st>=400&&ct.indexOf("json")<0){',
     '   return res.text().catch(function(){return "";}).then(function(t){',
     '    var cf=res.headers.get("cf-mitigated")==="challenge";',
@@ -513,17 +587,17 @@ function buildClientPatch(config = getConfig()) {
     '  var a=[].slice.call(arguments);if(typeof a[1]==="string")a[1]=fix(a[1]);',
     '  return oo.apply(this,a);};}catch(e){}',
     'try{var os=Element.prototype.setAttribute;Element.prototype.setAttribute=function(n,v){',
-    '  if(typeof v==="string"&&/^(src|href|poster|action|data)$/i.test(n))v=fix(v);',
+    '  if(typeof v==="string"&&/^(src|href|poster|action|data)$/i.test(n))v=resourceUrl(this,n.toLowerCase(),v);',
     '  return os.call(this,n,v);};}catch(e){}',
     '[["HTMLImageElement","src"],["HTMLSourceElement","src"],["HTMLIFrameElement","src"],',
     ' ["HTMLScriptElement","src"],["HTMLTrackElement","src"],["HTMLMediaElement","src"],',
-    ' ["HTMLMediaElement","poster"],["HTMLAnchorElement","href"],["HTMLLinkElement","href"],',
+    ' ["HTMLVideoElement","poster"],["HTMLAnchorElement","href"],["HTMLLinkElement","href"],',
     ' ["HTMLFormElement","action"]].forEach(function(p){try{',
     '  var C=window[p[0]];if(!C)return;',
     '  var d=Object.getOwnPropertyDescriptor(C.prototype,p[1]);',
     '  if(d&&d.set&&d.configurable)Object.defineProperty(C.prototype,p[1],{',
     '    configurable:true,enumerable:d.enumerable,get:d.get,',
-    '    set:function(v){return d.set.call(this,fix(v));}});',
+    '    set:function(v){return d.set.call(this,resourceUrl(this,p[1],v));}});',
     ' }catch(e){}});',
     // 先按上游目录解析相对链接，再映射回本站，保留 /p/<host> 和签名查询串。
     'try{window.URL=(function(PU){return class extends PU{constructor(u,b){',
@@ -975,27 +1049,143 @@ function log(config, ...args) {
   if (config.debug) console.log('[iwara-worker]', ...args);
 }
 
+// 两个站点共享账户额度。通过服务绑定只读取占用比例，避免在双站复制 Analytics 密钥。
+let quotaSample = null;
+async function readQuotaSample(service, config) {
+  const now = Date.now();
+  const day = Math.floor(now / (DAY_SECONDS * 1000));
+  const ttl = quotaSample?.failed ? Math.min(30, config.quotaCheckSeconds) : config.quotaCheckSeconds;
+  // 只缓存用量，按当前配置重新判断阈值。跨 UTC 日期时强制更新。
+  if (!quotaSample || quotaSample.day !== day || now - quotaSample.time >= ttl * 1000) {
+    let fraction = 0;
+    let failed = false;
+    try {
+      const response = await service.fetch('https://quota.internal/usage', { signal: AbortSignal.timeout(3000) });
+      if (!response.ok) throw new Error('quota service unavailable');
+      const result = await response.json();
+      if (!Number.isFinite(result.fraction) || result.fraction < 0) throw new Error('quota unavailable');
+      fraction = result.fraction;
+    } catch {
+      failed = true;
+    }
+    if (quotaSample?.day > day) return quotaSample;
+    const previous = quotaSample?.day === day ? quotaSample.peakFraction : 0;
+    quotaSample = { fraction, peakFraction: Math.max(previous, fraction), day, time: now, failed };
+  }
+  return quotaSample;
+}
+
+async function readQuotaLevel(service, config) {
+  const sample = await readQuotaSample(service, config);
+  let level = 0;
+  for (const threshold of config.quotaThresholds) {
+    if (threshold > 0 && sample.fraction >= threshold / 100) level = threshold;
+  }
+  return level;
+}
+
+async function requestLimitStatus(service, config) {
+  if (!config.requestLimit) return { state: 'disabled', estimatedUsedRequests: null };
+  if (!service) return { state: 'unavailable', estimatedUsedRequests: null };
+
+  const day = Math.floor(Date.now() / (DAY_SECONDS * 1000));
+  const fractionLimit = config.requestLimit / config.quotaAccountDailyLimit;
+  // 达到限额后，同一 UTC 日内保留已观测的最高用量，避免采样波动导致反复开放。
+  let sample = quotaSample;
+  if (sample?.day !== day || sample.peakFraction < fractionLimit) {
+    sample = await readQuotaSample(service, config);
+  }
+  if (sample.peakFraction >= fractionLimit) {
+    return { state: 'reached', estimatedUsedRequests: Math.round(sample.peakFraction * config.quotaAccountDailyLimit) };
+  }
+  if (sample.failed) return { state: 'unavailable', estimatedUsedRequests: null };
+  return { state: 'ok', estimatedUsedRequests: Math.round(sample.fraction * config.quotaAccountDailyLimit) };
+}
+
+function requestLimitResponse(request, state, requestLimit) {
+  const reached = state === 'reached';
+  const now = Date.now();
+  const resetTime = (Math.floor(now / (DAY_SECONDS * 1000)) + 1) * DAY_SECONDS * 1000;
+  const retryAfter = reached ? Math.ceil((resetTime - now) / 1000) : 30;
+  const resetAt = new Date(resetTime).toISOString();
+  const resetDate = new Date(resetTime + 8 * 3600000).toISOString().slice(0, 10);
+  const resetLabel = '北京时间 ' + resetDate + ' 08:00';
+  const code = reached ? 'request_limit_reached' : 'quota_unavailable';
+  const title = reached ? '今日请求限额已用完' : '服务暂时不可用';
+  const message = reached
+    ? '本站已启用每日请求限额，当前账户用量已达到设定的 ' + requestLimit.toLocaleString('en-US') +
+      ' 次上限，TV 与 AI 站暂时停止服务。请于' + resetLabel + ' 额度重置后再访问。'
+    : '暂时无法确认账户剩余额度，双站服务暂停。请稍后重试。';
+  const detail = reached ? '每次访问仍会消耗请求额度，请等待重置，避免频繁刷新。' : '';
+  const navigation = request.headers.get('sec-fetch-mode') === 'navigate' ||
+    (request.headers.get('accept') || '').includes('text/html');
+  const headers = {
+    'content-type': navigation ? 'text/html; charset=utf-8' : 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'retry-after': String(retryAfter),
+    'x-iwara-proxy-error': code,
+  };
+  const body = navigation
+    ? '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
+      '<title>Iwara · ' + title + '</title><link rel="icon" href="data:,"><style>' +
+      ':root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;font:16px/1.8 system-ui,sans-serif;background:Canvas;color:CanvasText}' +
+      'main{width:min(100%,480px);padding:28px;border:1px solid #8885;border-radius:16px}h1{font-size:24px;line-height:1.4;margin:0 0 16px}p{margin:0 0 14px}p:last-child{margin-bottom:0}.detail{font-size:14px;opacity:.8}' +
+      '</style></head><body><main><h1>' + title + '</h1><p>' + message + '</p>' +
+      (detail ? '<p class="detail">' + detail + '</p>' : '') + '</main></body></html>'
+    : JSON.stringify({ message: 'errors.serverError', code, error: message + detail, retryAfter,
+      requestLimit, ...(reached ? { resetAt } : {}) });
+  return new Response(request.method === 'HEAD' ? null : body, { status: 503, headers });
+}
+
+function browserCacheTtl(request, target, upstream, contentType, cache) {
+  if (request.method !== 'GET' || upstream.status !== 200 || request.headers.has('authorization') ||
+      upstream.headers.has('set-cookie') || /(?:private|no-store|no-cache|max-age\s*=\s*"?0\b)/i.test(upstream.headers.get('cache-control') || '')) return null;
+  const path = target.path;
+  if (target.host === 'i.iwara.tv' && /^image\/(?:jpeg|png|webp|avif|gif)\b/.test(contentType) &&
+      /^\/image\/(?:thumbnail|avatar)\/[^?]+$/.test(path)) {
+    return path.startsWith('/image/avatar/') ? cache.avatar : cache.thumbnail;
+  }
+  if (/^(?:www\.)?iwara\.(?:tv|ai)$/.test(target.host) &&
+      /(?:javascript|ecmascript|text\/css)/.test(contentType) &&
+      /[.-][a-f0-9]{8,64}(?:\.chunk)?\.(?:m?js|css)$/i.test(path) && !path.includes('?')) return cache.static;
+  return null;
+}
+
+function privateCacheControl(ttl) {
+  return ttl > 0 ? 'private, max-age=' + ttl : 'no-store';
+}
+
 async function handleRequest(request, env = {}) {
   const incomingUrl = new URL(request.url);
   const config = getConfig(env, request.url);
+  // 仅作为没有 WAF 时的后备。已进入 Worker 的请求仍计入调用量。
+  if (config.blockDart && /^Dart\//i.test(request.headers.get('user-agent') || '')) {
+    return new Response(null, { status: 403, headers: { 'cache-control': 'no-store' } });
+  }
+
+  const versionRequest = incomingUrl.pathname === LOCAL_VERSION_PATH || incomingUrl.pathname === LOCAL_VERSION_PATH + '/';
+  const limit = config.requestLimit ? await requestLimitStatus(env.QUOTA_SERVICE, config) : null;
+  if (!versionRequest && limit && limit.state !== 'ok') {
+    return requestLimitResponse(request, limit.state, config.requestLimit);
+  }
 
   if (incomingUrl.pathname === ANIME4K_PATH) {
     if (!config.anime4k) return new Response(null, { status: 404, headers: { 'cache-control': 'no-store' } });
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response(null, { status: 405, headers: { allow: 'GET, HEAD' } });
     }
-    const current = incomingUrl.pathname + incomingUrl.search === await anime4kUrl();
+    const ttl = incomingUrl.pathname + incomingUrl.search === await anime4kUrl() ? config.browserCache.anime4k : 0;
     return new Response(request.method === 'HEAD' ? null : ANIME4K_CLIENT, {
       headers: {
         'content-type': 'text/javascript; charset=utf-8',
-        'cache-control': current ? 'public, max-age=31536000, immutable' : 'no-store',
+        'cache-control': ttl ? 'public, max-age=' + ttl + ', immutable' : 'no-store',
         'x-content-type-options': 'nosniff',
       },
     });
   }
 
   // 本地自检：确认当前部署的版本与生效的登录配置（不含任何凭据）。
-  if (incomingUrl.pathname === LOCAL_VERSION_PATH || incomingUrl.pathname === LOCAL_VERSION_PATH + '/') {
+  if (versionRequest) {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response('Method Not Allowed', { status: 405, headers: { allow: 'GET, HEAD' } });
     }
@@ -1008,6 +1198,16 @@ async function handleRequest(request, env = {}) {
       loginCooldown: config.loginCooldown,
       fixFormatjs: config.fixFormatjs,
       anime4k: config.anime4k,
+      blockDart: config.blockDart,
+      browserCacheSeconds: config.browserCache,
+      quotaProtection: config.quotaProtection,
+      quotaServiceBound: !!env.QUOTA_SERVICE,
+      quotaThresholds: config.quotaThresholds,
+      quotaCheckSeconds: config.quotaCheckSeconds,
+      requestLimit: config.requestLimit,
+      quotaAccountDailyLimit: config.quotaAccountDailyLimit,
+      requestLimitState: limit?.state || 'disabled',
+      estimatedAccountRequests: limit?.estimatedUsedRequests ?? null,
     }, null, 2);
     return new Response(request.method === 'HEAD' ? null : body, {
       status: 200,
@@ -1036,7 +1236,7 @@ async function handleRequest(request, env = {}) {
   }
 
   if (isBlockedHost(target.host, config)) {
-    return new Response(null, { status: 204, headers: { 'cache-control': 'no-store' } });
+    return new Response(null, { status: 204, headers: { 'cache-control': privateCacheControl(config.browserCache.ad) } });
   }
 
   const trusted = isTrustedHost(target.host, config);
@@ -1151,6 +1351,10 @@ async function handleRequest(request, env = {}) {
     for (const name of TRANSFORMED_RES_HEADERS) headers.delete(name);
     headers.set('cache-control', 'no-store');
   }
+  if (trusted) {
+    const ttl = browserCacheTtl(request, target, upstream, contentType, config.browserCache);
+    if (ttl !== null) headers.set('cache-control', privateCacheControl(ttl));
+  }
 
   if (!canHaveBody || !rewritableText) {
     const body = canHaveBody ? upstream.body : null;
@@ -1187,7 +1391,15 @@ async function handleRequest(request, env = {}) {
     }
   }
 
-  if (contentType.includes('text/html')) {
+  const html = contentType.includes('text/html');
+  if (status === 200 && request.method === 'GET' &&
+      (html || (apiRequest && /^\/videos?(?:\/|$)/.test(targetPath)))) {
+    // 新阈值和当前档位一起发给已打开的 SPA，关闭保护时也要清除旧档位。
+    config.pressure = config.quotaProtection ? await readQuotaLevel(env.QUOTA_SERVICE, config) : 0;
+    headers.set('x-iwara-quota-level', String(config.pressure));
+    headers.set('x-iwara-quota-thresholds', config.quotaThresholds.join(','));
+  }
+  if (html) {
     try {
       text = injectPatch(text, config, config.anime4k ? await anime4kUrl() : undefined);
     } catch (error) {
